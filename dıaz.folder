@@ -1,0 +1,111 @@
+from typing import List, Dict
+class BaseConnector:
+    name = "base"
+    def fetch(self, url:str) -> List[Dict]:
+        raise NotImplementedError
+from typing import List, Dict, Optional
+import httpx
+from bs4 import BeautifulSoup
+import re
+from .base import BaseConnector
+
+def parse_int(txt: str) -> Optional[int]:
+    if not txt: return None
+    t = re.sub(r"[^0-9]", "", txt)
+    return int(t) if t.isdigit() else None
+
+class GenericHTMLConnector(BaseConnector):
+    name = "generic"
+    def __init__(self, selectors: dict | None = None, timeout=20.0):
+        self.selectors = selectors or {}
+        self.timeout = timeout
+    def fetch(self, url:str) -> List[Dict]:
+        headers = {"User-Agent":"Mozilla/5.0", "Accept-Language":"tr-TR,tr;q=0.9,en;q=0.8"}
+        with httpx.Client(timeout=self.timeout, headers=headers, follow_redirects=True) as client:
+            r = client.get(url)
+            r.raise_for_status()
+        soup = BeautifulSoup(r.text, "lxml")
+        items = []
+        container_sel = self.selectors.get("container")
+        if container_sel:
+            candidates = soup.select(container_sel)
+        else:
+            candidates = soup.select(".listing-item, .result-item, .searchResultsItem, .card, li, article")
+        for el in candidates[:200]:
+            try:
+                title_el = el.select_one(self.selectors.get("title","")) if self.selectors.get("title") else (el.select_one("h3,a") or el)
+                title = title_el.get_text(" ", strip=True) if title_el else ""
+                link_el = el.select_one(self.selectors.get("link","")) if self.selectors.get("link") else el.find("a", href=True)
+                href = link_el["href"] if link_el and link_el.has_attr("href") else None
+                if href and href.startswith("/"):
+                    pass
+                price_el = el.select_one(self.selectors.get("price","")) if self.selectors.get("price") else el.find(string=re.compile(r"(TL|₺|lira|TL)"))
+                price_text = price_el if isinstance(price_el, str) else (price_el.get_text(" ", strip=True) if price_el else "")
+                price = parse_int(price_text)
+                year_el = el.select_one(self.selectors.get("year","")) if self.selectors.get("year") else el.find(string=re.compile(r"20\d{2}|19\d{2}"))
+                year = None
+                if year_el:
+                    y = re.search(r"(20\d{2}|19\d{2})", year_el if isinstance(year_el, str) else year_el.get_text())
+                    if y: year = int(y.group(1))
+                km_el = el.select_one(self.selectors.get("km","")) if self.selectors.get("km") else el.find(string=re.compile(r"\d+\.?\d*\s?km", re.IGNORECASE))
+                km = None
+                if km_el:
+                    km = parse_int(km_el if isinstance(km_el, str) else km_el.get_text())
+                items.append({"title": title, "url": href, "price": price, "year": year, "km": km})
+            except Exception:
+                continue
+        cleaned = []
+        for it in items:
+            t = it.get("title","")
+            parts = t.split()
+            make = parts[0] if parts else ""
+            model = parts[1] if len(parts)>1 else ""
+            cleaned.append({
+                "make": make, "model": model, "year": it.get("year"), "km": it.get("km"),
+                "price": it.get("price"), "url": it.get("url"), "title": t
+            })
+        return cleaned
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENV PORT=8001
+EXPOSE 8001
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8001"]
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Diaz – Fırsat Bulucu (AI)</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar"><div class="brand">Diaz</div></header>
+<main class="container">
+  <section class="panel">
+    <h2>Filtreler</h2>
+    <div class="grid">
+      <div class="field"><label>Marka</label><input id="make" placeholder="BMW, Audi, Toyota..."></div>
+      <div class="field"><label>Model</label><input id="model" placeholder="320i, A4, Corolla..."></div>
+      <div class="field"><label>Bütçe Min (TL)</label><input id="minPrice" type="number" value="800000"></div>
+      <div class="field"><label>Bütçe Max (TL)</label><input id="maxPrice" type="number" value="6000000"></div>
+      <div class="field">
+        <label>Fırsat Eşiği (%)</label>
+        <select id="threshold"><option value="15">En az %15</option><option value="30">%30 ve üzeri</option></select>
+      </div>
+    </div>
+    <div class="actions"><button id="btnSearch">Fırsatları Göster</button></div>
+    <p class="muted">İpucu: Modeli boş bırakıp tüm markalarda fırsatları görebilirsin.</p>
+  </section>
+  <section class="panel">
+    <h2>Sonuçlar</h2>
+    <ul id="list" class="cards"></ul>
+    <div id="empty" class="empty hidden">Kriterlere uygun fırsat bulunamadı.</div>
+  </section>
+</main>
+<footer class="footer">© <span id="year"></span> Diaz • Kişisel kullanım</footer>
+<script src="app.js"></script>
+</body>
+</html>
